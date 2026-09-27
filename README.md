@@ -1,127 +1,163 @@
-*This project has been created as part of the 42 curriculum by hwakatsu.*
+*This project was created as part of the 42 curriculum by hwakatsu.*
 
 # Codexion
 
-## Description
+Codexion is a POSIX threads simulation in which multiple coders compete for
+shared USB dongles. Each coder needs two dongles before compiling, releases
+them afterward, and then moves through debugging and refactoring states.
 
-Codexion is a concurrency simulation where multiple coders compete for limited USB dongles to compile. Each coder runs as a POSIX thread and must acquire two dongles simultaneously — one in each hand — before compiling. After compiling, they release the dongles and proceed to debug and refactor before attempting to compile again.
+The project demonstrates:
 
-The simulation stops either when a coder burns out (fails to start compiling within `time_to_burnout` milliseconds since their last compile) or when all coders have compiled the required number of times.
+- mutex-protected shared state
+- global lock ordering for deadlock prevention
+- per-dongle FIFO and EDF request scheduling
+- a min-heap priority queue
+- a monitor thread for burnout and completion detection
+- serialized logging across concurrent threads
 
-The project explores thread synchronization, deadlock prevention, starvation avoidance, and fair resource arbitration using FIFO or EDF scheduling policies implemented with a custom priority queue (min-heap).
+## Simulation Model
 
-## Instructions
+Each coder runs in its own thread and repeatedly performs this cycle:
 
-### Compilation
+```text
+WAITING → COMPILING → DEBUGGING → REFACTORING → WAITING
+```
+
+A coder must own both adjacent dongles before entering `COMPILING`. The
+simulation stops when a coder reaches its burnout deadline or when every coder
+has completed the required number of compiles.
+
+## Concurrency Design
+
+### Ordered acquisition
+
+`set_order` sorts the two dongles by index. Every coder locks the lower-indexed
+dongle mutex first and the higher-indexed mutex second. Using one global lock
+order removes the circular-wait condition required for deadlock.
+
+The ownership check happens while both mutexes are held. A coder claims the
+pair only when both dongles are available, both cooldowns have expired, and no
+higher-priority request is waiting for either dongle.
+
+### Shared-state protection
+
+| Mutex | Protected state |
+|---|---|
+| `dongle->mutex` | owner, cooldown deadline, local sequence, wait queue |
+| `coder->state_mutex` | last compile start time, compile count |
+| `sim->stop_mutex` | simulation stop flag |
+| `sim->finish_mutex` | number of completed coders |
+| `sim->log_mutex` | log output |
+
+### Scheduling
+
+Each dongle stores pending requests in a min-heap.
+
+- **FIFO** compares the per-dongle arrival sequence.
+- **EDF** first compares the coder's burnout deadline, then uses arrival
+  sequence and coder ID as tie-breakers.
+
+Initial request sequence values stagger the first round of contention. Later
+requests receive increasing sequence values from the individual dongle.
+Scheduling is applied independently to each dongle; acquiring a pair still
+requires the same coder to be eligible for both resources.
+
+### Monitoring
+
+The monitor thread checks two conditions:
+
+1. whether every coder reached the required compile count
+2. whether a coder exceeded `time_to_burnout` since its last compile start
+
+The loop requests a 1 ms sleep between checks. Actual timing depends on OS
+scheduling and timer resolution.
+
+## Priority Queue
+
+`src/heap.c` implements a binary min-heap. `push_request` and `pop_request`
+restore heap order with shift-up and shift-down operations, giving O(log n)
+insertion and removal.
+
+Each dongle is shared by at most two coders, but the heap keeps scheduling
+policy separate from the resource-acquisition logic.
+
+## Build and Run
 
 ```bash
 make
 ```
 
-This compiles the project with `-Wall -Wextra -Werror -pthread` and produces the `codexion` executable.
+The project is compiled with `-Wall -Wextra -Werror -pthread`.
 
-```bash
-make clean    # remove object files
-make fclean   # remove object files and executable
-make re       # full rebuild
+```text
+./codexion number_of_coders time_to_burnout time_to_compile \
+  time_to_debug time_to_refactor number_of_compiles_required \
+  dongle_cooldown scheduler
 ```
 
-### Execution
+All time values are milliseconds. `scheduler` must be `fifo` or `edf`.
 
-```
-./codexion number_of_coders time_to_burnout time_to_compile time_to_debug time_to_refactor number_of_compiles_required dongle_cooldown scheduler
-```
+Example:
 
-All arguments are mandatory. Times are in milliseconds. `scheduler` must be exactly `fifo` or `edf`.
-
-**Example:**
 ```bash
 ./codexion 5 1200 200 100 100 4 50 edf
 ```
 
-### Log format
+Log lines use this format:
 
-Each state change is printed as:
-```
-timestamp_in_ms coder_id message
-```
-
-Messages: `has taken a dongle`, `is compiling`, `is debugging`, `is refactoring`, `burned out`.
-
-## Blocking cases handled
-
-**Deadlock prevention**
-
-Deadlock arises when every coder holds one dongle and waits for the other (circular wait — one of Coffman's four conditions). This is eliminated by enforcing a global lock ordering: each coder always acquires the dongle with the smaller index first (`set_order`). Since all threads acquire locks in the same order, circular wait cannot occur.
-
-**Starvation prevention**
-
-Under FIFO scheduling, requests are served strictly in arrival order per dongle, ensuring every waiting coder will eventually be served. Under EDF, the coder with the earliest burnout deadline is prioritized, which reduces the risk of any coder missing their deadline when parameters are feasible. A tie-breaker on `arrival_seq` makes EDF fully deterministic.
-
-To avoid starvation at simulation start, the first two rounds of dongle requests use a fixed `arrival_seq` assignment: odd-numbered coders receive `0` and even-numbered coders receive `1`. This ensures odd and even coders are interleaved from the very beginning rather than all competing at the same priority. When the total number of coders is odd, the one dongle shared only by two odd-numbered coders (dongle index 0) uses normal sequential ordering instead.
-
-**Cooldown handling**
-
-After a coder releases a dongle, it enters a cooldown period (`dongle_cooldown` ms) during which it cannot be taken. The `cooldown_until_ms` field is checked atomically inside the dongle's mutex in `can_take`, preventing any coder from acquiring a dongle before the cooldown expires.
-
-**Precise burnout detection**
-
-A dedicated monitor thread polls all coders every 1 ms. It checks `now - last_compile_start_ms >= time_to_burnout` under each coder's `state_mutex`. When burnout is detected, it sets `stop_simulation = true` under `stop_mutex` and logs the burnout message. The 1 ms polling interval guarantees the burnout log is printed within the required 10 ms window.
-
-**Log serialization**
-
-All output goes through `print_log`, which acquires `log_mutex` before calling `printf`. This prevents two messages from interleaving on the same line.
-
-## Thread synchronization mechanisms
-
-**`pthread_mutex_t` usage**
-
-The project uses five categories of mutexes:
-
-- `dongle->mutex` — protects `owner_coder_id`, `cooldown_until_ms`, `local_seq`, and `wait_queue` for each dongle. Acquired in index order (smaller dongle index first) to prevent deadlock.
-- `coder->state_mutex` — protects `last_compile_start_ms` and `compile_count` for each coder. Read by the monitor thread and written by the coder thread.
-- `sim->stop_mutex` — protects `stop_simulation`. Accessed by the monitor thread (to set it) and by every coder and the monitor (via `is_stopped`).
-- `sim->finish_mutex` — protects `finished_count`, incremented when a coder completes all required compiles.
-- `sim->log_mutex` — serializes all log output.
-
-**Race condition prevention example**
-
-When a coder checks whether it can take both dongles, it holds both `first->mutex` and `second->mutex` simultaneously before reading any state. Each dongle is checked independently with `can_take`, which verifies priority, ownership, and cooldown atomically under the lock:
-
-```c
-pthread_mutex_lock(&first->mutex);
-pthread_mutex_lock(&second->mutex);
-if (can_take(first, &reqs->first, now, sim)
-    && can_take(second, &reqs->second, now, sim))
-{
-    pop_request(&first->wait_queue, sim);
-    pop_request(&second->wait_queue, sim);
-    first->owner_coder_id = coder->id;
-    second->owner_coder_id = coder->id;
-}
-pthread_mutex_unlock(&second->mutex);
-pthread_mutex_unlock(&first->mutex);
+```text
+timestamp_ms coder_id message
 ```
 
-`can_take` checks three conditions atomically: the coder has the highest priority in the dongle's wait queue (`no_higher_priority`), the dongle has no current owner, and the cooldown has expired. This prevents two coders from both passing the check and claiming the same dongle.
+Possible state messages are `has taken a dongle`, `is compiling`,
+`is debugging`, `is refactoring`, and `burned out`.
 
-Since `pop_request` removes the top of the min-heap in O(log n), and priority is already verified by `can_take`, the pop is guaranteed to remove the correct request.
+## Tests
 
-**Thread-safe communication between coders and monitor**
+The black-box test suite builds the executable and checks:
 
-The monitor reads `last_compile_start_ms` under `state_mutex` and writes `stop_simulation` under `stop_mutex`. Coders read `stop_simulation` via `is_stopped()` which also acquires `stop_mutex`. This ensures the stop signal propagates safely without data races.
+- invalid argument rejection
+- single-coder burnout
+- FIFO completion counts
+- EDF completion counts
+- two dongle acquisitions for every compile
+- monotonic log timestamps and expected log format
 
-## Resources
+```bash
+python3 tests/test_codexion.py
+```
 
-**Concurrency and synchronization**
-- POSIX Threads Programming — Blaise Barney, Lawrence Livermore National Laboratory: https://hpc-tutorials.llnl.gov/posix/
-- The Little Book of Semaphores — Allen B. Downey: https://greenteapress.com/wp/semaphores/
-- Operating Systems: Three Easy Pieces (Concurrency chapters) — Arpaci-Dusseau: https://pages.cs.wisc.edu/~remzi/OSTEP/
+The tests use Python's standard `unittest` module and do not add a runtime
+dependency to the C program.
 
-**Scheduling algorithms**
-- Earliest Deadline First scheduling: https://www.geeksforgeeks.org/operating-systems/earliest-deadline-first-edf-cpu-scheduling-algorithm/
-- Priority queue (binary heap): https://www.geeksforgeeks.org/dsa/priority-queue-using-binary-heap/
+## Limitations
 
-**How AI was used**
+- FIFO and EDF define per-dongle request priority. They reduce unfair
+  acquisition order but do not constitute a formal guarantee that no coder can
+  burn out under every timing configuration.
+- The implementation uses short polling sleeps while waiting for resources
+  and while monitoring state; it does not use condition variables.
+- Timing is based on `gettimeofday` and is affected by OS scheduling and timer
+  resolution.
+- The included tests validate observable behavior for representative inputs.
+  They are not a proof of all possible thread interleavings.
 
-AI was used throughout this project as a design and review assistant. Specific uses included: discussing the dongle acquisition algorithm and deadlock prevention strategy, reviewing mutex usage and identifying potential race conditions, explaining heap operations and the design trade-off between `remove_request` and `pop_request`, discussing the initial odd/even `arrival_seq` ordering to prevent early starvation, suggesting naming improvements for readability, and reviewing the `monitor_routine` logic. All generated suggestions were reviewed, tested, and understood before being incorporated.
+## Project Structure
+
+| File | Responsibility |
+|---|---|
+| `src/coder_routine.c` | coder state cycle and completion counting |
+| `src/dongles.c` | request creation, lock ordering, release and cooldown |
+| `src/dongles_utils.c` | priority checks and atomic pair acquisition |
+| `src/heap.c` | request priority queue |
+| `src/monitor_routine.c` | burnout and completion monitoring |
+| `src/sim_control.c` | initialization, stop state, cleanup |
+| `src/threads_control.c` | thread creation and joining |
+| `src/parse_args.c` | CLI validation |
+
+## AI Assistance
+
+AI was used as a design and review aid for discussions about lock ordering,
+mutex coverage, heap operations, scheduling trade-offs, and documentation.
+The final implementation decisions and validation remained the author's
+responsibility.
